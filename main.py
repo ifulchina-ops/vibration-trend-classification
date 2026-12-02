@@ -1,1385 +1,508 @@
-#!/usr/bin/env python3
-"""Vibration trend classification and onset estimation.
-
-Reads one JSON case ({"timestamps": [...], "values": [...]}) from the .in
-file in MAKEFUN_INPUT_DIR (default /input) and writes {"label": ...,
-"onset_time": ...} to the matching .out file in MAKEFUN_OUTPUT_DIR
-(default /output). Falls back to stdin/stdout when no .in file is present.
-
-Method (all in log-amplitude space, robust statistics throughout):
-  1. Split low inactive floor readings from active readings.
-  2. Apply insufficient-data rules A (active count) and B (active span).
-  3. Mark isolated glitches; drop them for shape analysis only.
-  4. Drop decaying restart transients after inactive gaps.
-  5. Scan for a change point with constant/step/rise/spike model fits,
-     require a clear effect size, then classify the post-onset shape.
-  6. Apply rule C (unconfirmed upward departure at the very end).
-"""
-import json
-import math
-import os
-import sys
-
-
-# ---------- small robust helpers ----------
-
-def median(xs):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
-        return 0.0
-    m = n // 2
-    if n % 2:
-        return s[m]
-    return 0.5 * (s[m - 1] + s[m])
-
-
-def quantile(xs, q):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
-        return 0.0
-    if n == 1:
-        return s[0]
-    pos = q * (n - 1)
-    lo = int(math.floor(pos))
-    hi = min(lo + 1, n - 1)
-    frac = pos - lo
-    return s[lo] * (1.0 - frac) + s[hi] * frac
-
-
-def mad_sigma(xs, center=None):
-    if not xs:
-        return 0.0
-    c = median(xs) if center is None else center
-    return 1.4826 * median([abs(x - c) for x in xs])
-
-
-def huber(r, c):
-    a = abs(r)
-    if a <= c:
-        return 0.5 * r * r
-    return c * (a - 0.5 * c)
-
-
-# ---------- preprocessing ----------
-
-def split_inactive(values, times):
-    """Return a boolean list: True where the reading is an inactive floor
-    reading. The floor is the tight low cluster far below the active
-    level (estimated from the upper quartile, so a majority-floor series
-    still splits). A low cluster that forms one long prefix block with a
-    confirmed active segment after it is a step's pre-baseline, not a
-    floor, and is left active."""
-    n = len(values)
-    ref = quantile(values, 0.90)
-    if ref <= 0:
-        return [False] * n
-    logs = sorted(math.log(max(v, 1e-9)) for v in values)
-    thr_gap = None
-    best_gap = 0.45
-    for j in range(n - 1):
-        gap = logs[j + 1] - logs[j]
-        if gap < best_gap:
-            continue
-        if j + 1 < 3 and not (j + 1 == 2 and gap >= 2.5):
-            continue  # a lone low glitch is not a floor cluster
-        lower_med = math.exp(median(logs[:j + 1]))
-        if lower_med >= ref / 3.2:
-            continue
-        if math.exp(logs[j]) >= ref / 1.7:
-            continue
-        # The real floor boundary is the widest valid gap; a stray low
-        # glitch below the floor must not win over it.
-        best_gap = gap
-        thr_gap = math.exp(0.5 * (logs[j] + logs[j + 1]))
-    if thr_gap is not None:
-        thr = thr_gap
-    else:
-        # Fallback for a smeared floor boundary (no wide gap): estimate the
-        # floor level from the lowest readings against the upper quartile.
-        ref75 = quantile(values, 0.75)
-        low = sorted(v for v in values if v < ref75 / 3.0)
-        if not low:
-            return [False] * n
-        # The floor level comes from the bottom of the low cluster, not
-        # its decile: on a rise series the low cluster also holds the
-        # pre-rise baseline, whose level must not set the threshold.
-        floor_level = quantile(low, 0.02)
-        if floor_level <= 0:
-            floor_level = low[0]
-        thr = floor_level * 2.2
-        if thr >= ref75 / 2.0:
-            return [False] * n
-    inactive = [v < thr for v in values]
-    # Contiguity guard: a single prefix block of "inactive" readings with
-    # baseline-like support, followed by a confirmed active segment, is a
-    # step's pre-baseline.
-    act = [i for i in range(n) if not inactive[i]]
-    ina = [i for i in range(n) if inactive[i]]
-    if act and ina and max(ina) < min(act):
-        ina_span = times[ina[-1]] - times[ina[0]]
-        act_span = times[act[-1]] - times[act[0]]
-        if len(ina) >= 8 and ina_span >= 10.0 and len(act) >= 15 and act_span >= 14.0:
-            return [False] * n
-    return inactive
-
-
-def mark_glitches(t, y):
-    """Isolated one-reading excursions: deviates from both neighbours in the
-    same direction by a wide margin."""
-    n = len(y)
-    g = [False] * n
-    for i in range(1, n - 1):
-        d1 = y[i] - y[i - 1]
-        d2 = y[i] - y[i + 1]
-        if d1 > 0.8 and d2 > 0.8:
-            g[i] = True
-        elif d1 < -0.8 and d2 < -0.8:
-            g[i] = True
-    return g
-
-
-def drop_restart_transients(t, y, sigma):
-    """After a long sampling gap, a short decaying elevation is a restart
-    transient, not a change. Return indices to exclude from shape analysis."""
-    n = len(t)
-    drop = set()
-    for i in range(1, n):
-        if t[i] - t[i - 1] < 4.0:
-            continue
-        # window: readings within 4 days after the restart
-        j = i
-        while j < n and t[j] - t[i] <= 4.0:
-            j += 1
-        win = list(range(i, j))
-        if len(win) < 2 or j >= n:
-            continue
-        pre = median(y[max(0, i - 6):i])
-        after = median(y[j:j + 6])
-        first = y[i]
-        last = y[win[-1]]
-        decays = first - last > 2.0 * sigma
-        returns = abs(after - pre) < max(2.5 * sigma, 0.10)
-        elevated = first - pre > max(3.0 * sigma, 0.12)
-        # A genuine spike whose rise fell inside the gap also decays and
-        # returns, but it holds several strongly elevated readings; a
-        # restart transient is strong only at its first reading.
-        strong = sum(1 for q in win if y[q] - pre > max(3.0 * sigma, 0.35))
-        if elevated and decays and returns and strong < 3:
-            drop.update(win)
-    return drop
-
-
-# ---------- model scanning (least squares with prefix sums) ----------
-
-class Prefix:
-    def __init__(self, t, y):
-        n = len(y)
-        self.n = n
-        self.t = t
-        self.y = y
-        self.sy = [0.0] * (n + 1)
-        self.syy = [0.0] * (n + 1)
-        self.st = [0.0] * (n + 1)
-        self.stt = [0.0] * (n + 1)
-        self.sty = [0.0] * (n + 1)
-        self.st2 = [0.0] * (n + 1)
-        self.st3 = [0.0] * (n + 1)
-        self.st4 = [0.0] * (n + 1)
-        self.st2y = [0.0] * (n + 1)
-        for i in range(n):
-            ti = t[i]
-            t2 = ti * ti
-            self.sy[i + 1] = self.sy[i] + y[i]
-            self.syy[i + 1] = self.syy[i] + y[i] * y[i]
-            self.st[i + 1] = self.st[i] + ti
-            self.stt[i + 1] = self.stt[i] + t2
-            self.sty[i + 1] = self.sty[i] + ti * y[i]
-            self.st2[i + 1] = self.st2[i] + t2
-            self.st3[i + 1] = self.st3[i] + t2 * ti
-            self.st4[i + 1] = self.st4[i] + t2 * t2
-            self.st2y[i + 1] = self.st2y[i] + t2 * y[i]
-
-    def sse_const(self, a, b):
-        """SSE of a constant fit on y[a:b]."""
-        m = b - a
-        if m <= 0:
-            return 0.0
-        s = self.sy[b] - self.sy[a]
-        return (self.syy[b] - self.syy[a]) - s * s / m
-
-    def sse_line(self, a, b):
-        """SSE of a linear fit on y[a:b]; returns (sse, slope, intercept)."""
-        m = b - a
-        if m < 2:
-            return 0.0, 0.0, (self.y[a] if m == 1 else 0.0)
-        st = self.st[b] - self.st[a]
-        sy = self.sy[b] - self.sy[a]
-        stt = self.stt[b] - self.stt[a]
-        sty = self.sty[b] - self.sty[a]
-        syy = self.syy[b] - self.syy[a]
-        den = m * stt - st * st
-        if den <= 1e-12:
-            return sse_const_from(syy, sy, m), 0.0, sy / m
-        slope = (m * sty - st * sy) / den
-        inter = (sy - slope * st) / m
-        sse = syy - 2.0 * inter * sy - 2.0 * slope * sty + m * inter * inter \
-            + 2.0 * inter * slope * st + slope * slope * stt
-        return max(sse, 0.0), slope, inter
-
-
-def sse_const_from(syy, sy, m):
-    return syy - sy * sy / m
-
-
-def scan_step(pf, kmin, kmax):
-    sy, syy, n = pf.sy, pf.syy, pf.n
-    syn, syyn = sy[n], syy[n]
-    best_k, best = None, None
-    for k in range(kmin, kmax + 1):
-        s1 = sy[k]
-        s2 = syn - s1
-        c = (syy[k] - s1 * s1 / k) + ((syyn - syy[k]) - s2 * s2 / (n - k))
-        if best is None or c < best:
-            best, best_k = c, k
-    return best_k, best
-
-
-def scan_rise(pf, kmin, kmax):
-    """Continuous constant-then-rising fit: the post segment is a line that
-    starts at the pre-segment level at the breakpoint, so the breakpoint
-    itself estimates the onset. O(n) via prefix sums."""
-    best_k, best, best_slope = None, None, 0.0
-    t, n = pf.t, pf.n
-    sy_a, syy_a, st_a, stt_a, sty_a = pf.sy, pf.syy, pf.st, pf.stt, pf.sty
-    syn, syyn, stn, sttn, styn = sy_a[n], syy_a[n], st_a[n], stt_a[n], sty_a[n]
-    for k in range(kmin, kmax + 1):
-        m = n - k
-        syk = sy_a[k]
-        lev1 = syk / k
-        tk = t[k]
-        sty = styn - sty_a[k]
-        sy = syn - syk
-        st = stn - st_a[k]
-        stt = sttn - stt_a[k]
-        syy = syyn - syy_a[k]
-        num = (sty - tk * sy) - lev1 * (st - tk * m)
-        den = stt - 2.0 * tk * st + tk * tk * m
-        if den <= 1e-12:
-            continue
-        b = num / den
-        if b <= 0:
-            continue
-        syy_c = syy - 2.0 * lev1 * sy + m * lev1 * lev1
-        sse_post = syy_c - 2.0 * b * num + b * b * den
-        c = (syy_a[k] - syk * syk / k) + max(sse_post, 0.0)
-        if best is None or c < best:
-            best, best_k, best_slope = c, k, b
-    return best_k, best, best_slope
-
-
-def scan_quad(pf, kmin, kmax):
-    """Continuous constant-then-accelerating fit: post segment is
-    lev1 + b*(t - t_k)^2 with b > 0. The breakpoint is the onset."""
-    best_k, best = None, None
-    t, n = pf.t, pf.n
-    sy_a, syy_a, st_a = pf.sy, pf.syy, pf.st
-    st2_a, st3_a, st4_a, sty_a, st2y_a = pf.st2, pf.st3, pf.st4, pf.sty, pf.st2y
-    syn, syyn, stn = sy_a[n], syy_a[n], st_a[n]
-    st2n, st3n, st4n, styn, st2yn = st2_a[n], st3_a[n], st4_a[n], sty_a[n], st2y_a[n]
-    for k in range(kmin, kmax + 1):
-        m = n - k
-        syk = sy_a[k]
-        lev1 = syk / k
-        tk = t[k]
-        tk2 = tk * tk
-        sy = syn - syk
-        st = stn - st_a[k]
-        st2 = st2n - st2_a[k]
-        st3 = st3n - st3_a[k]
-        st4 = st4n - st4_a[k]
-        sty = styn - sty_a[k]
-        st2y = st2yn - st2y_a[k]
-        syy = syyn - syy_a[k]
-        # u = (t - tk)^2 ; num = sum(u*(y-lev1)) ; den = sum(u^2)
-        num = (st2y - 2.0 * tk * sty + tk2 * sy) - lev1 * (st2 - 2.0 * tk * st + tk2 * m)
-        den = st4 - 4.0 * tk * st3 + 6.0 * tk2 * st2 - 4.0 * tk2 * tk * st + tk2 * tk2 * m
-        if den <= 1e-12:
-            continue
-        b = num / den
-        if b <= 0:
-            continue
-        syy_c = syy - 2.0 * lev1 * sy + m * lev1 * lev1
-        sse_post = syy_c - 2.0 * b * num + b * b * den
-        c = (syy_a[k] - syk * syk / k) + max(sse_post, 0.0)
-        if best is None or c < best:
-            best, best_k = c, k
-    return best_k, best
-
-
-def scan_recovery(pf, k1):
-    """Best second breakpoint after k1 for a three-constant (spike) fit."""
-    best_k, best = None, None
-    base = pf.sse_const(0, k1)
-    for k2 in range(k1 + 3, pf.n - 2):
-        c = base + pf.sse_const(k1, k2) + pf.sse_const(k2, pf.n)
-        if best is None or c < best:
-            best, best_k = c, k2
-    return best_k, best
-
-
-# ---------- robust level helpers ----------
-
-def level(xs):
-    return median(xs)
-
-
-def robust_cost(y, model_fn, c):
-    return sum(huber(yi - model_fn(i), c) for i, yi in enumerate(y))
-
-
-def window_medians(t, y, w=5):
-    # Rolling median with a maintained sorted window (bisect insert /
-    # delete are C-speed memmoves for these tiny windows).
-    import bisect
-    n = len(y)
-    out = [0.0] * n
-    half = w // 2
-    win = []
-    for i in range(n):
-        a = i - half
-        b = i + half + 1
-        if a < 0:
-            a = 0
-        if b > n:
-            b = n
-        if i == 0:
-            win = sorted(y[a:b])
-            cur_a, cur_b = a, b
-        else:
-            while cur_a < a:
-                del win[bisect.bisect_left(win, y[cur_a])]
-                cur_a += 1
-            while cur_b < b:
-                bisect.insort(win, y[cur_b])
-                cur_b += 1
-        m = len(win)
-        mid = m // 2
-        out[i] = win[mid] if m % 2 else 0.5 * (win[mid - 1] + win[mid])
-    return out
-
-
-def count_blocks(sm, lev1, sig_r):
-    """Count separated elevated blocks whose peak is a real elevation
-    (recurring operating levels), ignoring noise wiggles. Returns
-    (count, end index of the last block)."""
-    cn = len(sm)
-    band_blk = lev1 + max(2.0 * sig_r, 0.08)
-    band_hi = lev1 + max(3.5 * sig_r, 0.15)
-    band_lo = lev1 + max(1.5 * sig_r, 0.05)
-    blocks = 0
-    last_end = -1
-    i = 0
-    while i < cn:
-        if sm[i] > band_blk:
-            j = i
-            peak = sm[i]
-            while j < cn and sm[j] > band_lo:
-                peak = max(peak, sm[j])
-                j += 1
-            if peak > band_hi and j - i >= 2:
-                blocks += 1
-                last_end = j - 1
-            i = j
-        else:
-            i += 1
-    return blocks, last_end
-
-
-def huber_two_const(cy, k, c):
-    lev1 = median(cy[:k])
-    lev2 = median(cy[k:])
-    return (sum(huber(x - lev1, c) for x in cy[:k])
-            + sum(huber(x - lev2, c) for x in cy[k:]))
-
-
-def _basis(kind, dt):
-    if dt <= 0.0:
-        return 0.0
-    if kind == "lin":
-        return dt
-    if kind == "quad":
-        return dt * dt
-    return math.sqrt(dt)
-
-
-def prefix_medians(cy):
-    """Median of every prefix cy[:j+1] via two heaps: O(n log n) once
-    instead of a fresh sort per candidate breakpoint."""
-    import heapq
-    lo = []  # max-heap via negatives
-    hi = []
-    out = []
-    for x in cy:
-        if not lo or x <= -lo[0]:
-            heapq.heappush(lo, -x)
-        else:
-            heapq.heappush(hi, x)
-        if len(lo) > len(hi) + 1:
-            heapq.heappush(hi, -heapq.heappop(lo))
-        elif len(lo) < len(hi):
-            heapq.heappush(lo, -heapq.heappop(hi))
-        if len(lo) > len(hi):
-            out.append(-lo[0])
-        else:
-            out.append(0.5 * (-lo[0] + hi[0]))
-    return out
-
-
-def huber_rise_cost(ct, cy, j, kind, c, pmed=None):
-    """Robust cost of a continuous rise of the given shape starting at
-    index j from the pre-onset level; None if the fitted slope is not
-    positive. Shapes: lin, quad (accelerating), sqrt (decelerating),
-    kink (two slopes, slow then fast)."""
-    cn = len(cy)
-    if j is None or j < 2 or j >= cn - 1:
-        return None
-    lev1 = pmed[j - 1] if pmed is not None else median(cy[:j])
-    tj = ct[j]
-    if kind == "kink":
-        span = ct[-1] - tj
-        if span <= 0:
-            return None
-        kink_t = 0.4 * span
-        s11 = s12 = s22 = r1 = r2 = 0.0
-        for i in range(j, cn):
-            dt = ct[i] - tj
-            f1 = min(dt, kink_t)
-            f2 = max(0.0, dt - kink_t)
-            d = cy[i] - lev1
-            s11 += f1 * f1
-            s12 += f1 * f2
-            s22 += f2 * f2
-            r1 += f1 * d
-            r2 += f2 * d
-        det = s11 * s22 - s12 * s12
-        if det <= 0:
-            return None
-        b1 = (r1 * s22 - r2 * s12) / det
-        b2 = (r2 * s11 - r1 * s12) / det
-        if b1 < 0:
-            b1 = 0.0
-            b2 = r2 / s22 if s22 > 0 else 0.0
-        if b2 < 0:
-            b2 = 0.0
-            b1 = r1 / s11 if s11 > 0 else 0.0
-        if b1 <= 0 and b2 <= 0:
-            return None
-        if b1 * kink_t < 0.08:
-            return None  # flat first stage: that is a step, not a rise
-        cost = 0.0
-        cc = c
-        for i in range(j):
-            r = cy[i] - lev1
-            a = r if r >= 0.0 else -r
-            cost += 0.5 * r * r if a <= cc else cc * (a - 0.5 * cc)
-        for i in range(j, cn):
-            dt = ct[i] - tj
-            r = cy[i] - lev1 - b1 * min(dt, kink_t) - b2 * max(0.0, dt - kink_t)
-            a = r if r >= 0.0 else -r
-            cost += 0.5 * r * r if a <= cc else cc * (a - 0.5 * cc)
-        return cost
-    num = 0.0
-    den = 0.0
-    if kind == "lin":
-        for i in range(j, cn):
-            f = ct[i] - tj
-            if f > 0.0:
-                num += f * (cy[i] - lev1)
-                den += f * f
-    elif kind == "quad":
-        for i in range(j, cn):
-            f = ct[i] - tj
-            if f > 0.0:
-                f = f * f
-                num += f * (cy[i] - lev1)
-                den += f * f
-    else:  # sqrt
-        for i in range(j, cn):
-            f = ct[i] - tj
-            if f > 0.0:
-                f = math.sqrt(f)
-                num += f * (cy[i] - lev1)
-                den += f * f
-    if den <= 0.0:
-        return None
-    b = num / den
-    if b <= 0.0:
-        return None
-    cost = 0.0
-    cc = c
-    for i in range(j):
-        r = cy[i] - lev1
-        a = r if r >= 0.0 else -r
-        cost += 0.5 * r * r if a <= cc else cc * (a - 0.5 * cc)
-    if kind == "lin":
-        for i in range(j, cn):
-            f = ct[i] - tj
-            r = cy[i] - lev1 - (b * f if f > 0.0 else 0.0)
-            a = r if r >= 0.0 else -r
-            cost += 0.5 * r * r if a <= cc else cc * (a - 0.5 * cc)
-    elif kind == "quad":
-        for i in range(j, cn):
-            f = ct[i] - tj
-            r = cy[i] - lev1 - (b * f * f if f > 0.0 else 0.0)
-            a = r if r >= 0.0 else -r
-            cost += 0.5 * r * r if a <= cc else cc * (a - 0.5 * cc)
-    else:
-        for i in range(j, cn):
-            f = ct[i] - tj
-            r = cy[i] - lev1 - (b * math.sqrt(f) if f > 0.0 else 0.0)
-            a = r if r >= 0.0 else -r
-            cost += 0.5 * r * r if a <= cc else cc * (a - 0.5 * cc)
-    return cost
-
-
-def rise_total(ct, cy, j, kind):
-    """Fitted total rise (log units) of a rise model at breakpoint j."""
-    cn = len(cy)
-    lev1 = median(cy[:j])
-    tj = ct[j]
-    span = ct[-1] - tj
-    if kind == "kink":
-        kink_t = 0.4 * span
-        s11 = s12 = s22 = r1 = r2 = 0.0
-        for i in range(j, cn):
-            dt = ct[i] - tj
-            f1 = min(dt, kink_t)
-            f2 = max(0.0, dt - kink_t)
-            d = cy[i] - lev1
-            s11 += f1 * f1
-            s12 += f1 * f2
-            s22 += f2 * f2
-            r1 += f1 * d
-            r2 += f2 * d
-        det = s11 * s22 - s12 * s12
-        if det <= 0:
-            return 0.0
-        b1 = max(0.0, (r1 * s22 - r2 * s12) / det)
-        b2 = max(0.0, (r2 * s11 - r1 * s12) / det)
-        return b1 * kink_t + b2 * (span - kink_t)
-    num = 0.0
-    den = 0.0
-    for i in range(j, cn):
-        f = _basis(kind, ct[i] - tj)
-        num += f * (cy[i] - lev1)
-        den += f * f
-    if den <= 0.0:
-        return 0.0
-    return max(0.0, num / den) * _basis(kind, span)
-
-
-def huber_refine(ct, cy, j0, kind, c, pmed=None):
-    """Local robust-cost scan for the best rise breakpoint near j0:
-    coarse pass at stride 8, then a stride-2 pass around the winner."""
-    cn = len(cy)
-    if j0 is None:
-        return None
-    if pmed is None:
-        pmed = prefix_medians(cy)
-    lo = max(3, j0 - 40)
-    hi = min(cn - 4, j0 + 15)
-    best_j = None
-    best_cost = None
-    j = lo
-    while j <= hi:
-        cost = huber_rise_cost(ct, cy, j, kind, c, pmed)
-        if cost is not None and (best_cost is None or cost < best_cost):
-            best_cost = cost
-            best_j = j
-        j += 8
-    if best_j is None:
-        return None
-    for j in range(max(lo, best_j - 8), min(hi, best_j + 8) + 1, 2):
-        cost = huber_rise_cost(ct, cy, j, kind, c, pmed)
-        if cost is not None and cost < best_cost:
-            best_cost = cost
-            best_j = j
-    return best_j
-
-
-def coarse_seed(ct, cy, kind, c, pmed=None):
-    """Coarse global scan for a rise breakpoint seed: the least-squares
-    scans can seed far from the robust optimum (a decelerating rise
-    seeds late), so sample the whole range before refining."""
-    cn = len(cy)
-    if pmed is None:
-        pmed = prefix_medians(cy)
-    step = max(1, cn // 20)
-    best_j = None
-    best_cost = None
-    j = 4
-    while j <= cn - 5:
-        cost = huber_rise_cost(ct, cy, j, kind, c, pmed)
-        if cost is not None and (best_cost is None or cost < best_cost):
-            best_cost = cost
-            best_j = j
-        j += step
-    return best_j
-
-
-def rise_onset(ct, cy, sm, kind, j, sig_r):
-    if kind == "lin":
-        # Rescan the breakpoint with the pre-onset level held fixed:
-        # letting the level refit at each candidate lets an early
-        # breakpoint win by fitting a lower baseline to fewer readings.
-        cn = len(cy)
-        lev1 = median(cy[:j])
-        c_hub = max(2.5 * sig_r, 0.05)
-        # Rank candidates on a thinned series for large cases; the
-        # breakpoint only needs index accuracy within one stride.
-        if cn > 1500:
-            stride = cn // 1500 + 1
-            idx2 = list(range(0, cn, stride))
-            if idx2[-1] != cn - 1:
-                idx2.append(cn - 1)
-            ct2 = [ct[i] for i in idx2]
-            cy2 = [cy[i] for i in idx2]
-            j2 = min(range(len(idx2)), key=lambda i: abs(idx2[i] - j))
-            lev1_2 = median(cy2[:j2]) if j2 >= 3 else lev1
-            best_j2, best_cost = j2, None
-            for cand in range(max(3, j2 - 12), min(len(cy2) - 4, j2 + 15) + 1):
-                tj = ct2[cand]
-                num = 0.0
-                den = 0.0
-                for i in range(cand, len(cy2)):
-                    f = ct2[i] - tj
-                    if f > 0:
-                        num += f * (cy2[i] - lev1_2)
-                        den += f * f
-                if den <= 0:
-                    continue
-                b = num / den
-                if b <= 0:
-                    continue
-                cost = sum(huber(cy2[i] - lev1_2, c_hub) for i in range(cand))
-                for i in range(cand, len(cy2)):
-                    cost += huber(cy2[i] - lev1_2 - b * max(ct2[i] - tj, 0.0), c_hub)
-                if best_cost is None or cost < best_cost:
-                    best_cost, best_j2 = cost, cand
-            jf = idx2[best_j2]
-            return 0.5 * (ct[max(jf - 1, 0)] + ct[min(jf, cn - 1)])
-        best_j, best_cost = j, None
-        for cand in range(max(3, j - 20), min(cn - 4, j + 25) + 1):
-            tj = ct[cand]
-            num = 0.0
-            den = 0.0
-            for i in range(cand, cn):
-                f = ct[i] - tj
-                if f > 0:
-                    num += f * (cy[i] - lev1)
-                    den += f * f
-            if den <= 0:
-                continue
-            b = num / den
-            if b <= 0:
-                continue
-            cost = sum(huber(cy[i] - lev1, c_hub) for i in range(cand))
-            for i in range(cand, cn):
-                cost += huber(cy[i] - lev1 - b * max(ct[i] - tj, 0.0), c_hub)
-            if best_cost is None or cost < best_cost:
-                best_cost, best_j = cost, cand
-        return 0.5 * (ct[max(best_j - 1, 0)] + ct[min(best_j, cn - 1)])
-    cn = len(ct)
-    if kind == "quad":
-        # Rescan with the baseline level held at the early-segment
-        # level: a free level lets an early breakpoint absorb the
-        # flat pre-onset stretch into a slow quadratic start.
-        if cn > 1500:
-            stride = cn // 1500 + 1
-            idx2 = list(range(0, cn, stride))
-            if idx2[-1] != cn - 1:
-                idx2.append(cn - 1)
-            ct2 = [ct[i] for i in idx2]
-            cy2 = [cy[i] for i in idx2]
-            j2 = min(range(len(idx2)), key=lambda i: abs(idx2[i] - j))
-            onset2 = rise_onset(ct2, cy2, sm, "quad", j2, sig_r)
-            return onset2
-        lev1e = median(cy[:max(6, cn // 5)])
-        c_hub = max(2.5 * sig_r, 0.05)
-        best_j, best_cost = j, None
-        cand = max(6, j - 25)
-        hi = min(cn - 4, j + 30)
-        while cand <= hi:
-            tj = ct[cand]
-            num = 0.0
-            den = 0.0
-            for i in range(cand, cn):
-                f = ct[i] - tj
-                if f > 0.0:
-                    f = f * f
-                    num += f * (cy[i] - lev1e)
-                    den += f * f
-            if den > 0.0:
-                b = num / den
-                if b > 0.0:
-                    cost = 0.0
-                    for i in range(cand):
-                        r = cy[i] - lev1e
-                        a = r if r >= 0.0 else -r
-                        cost += 0.5 * r * r if a <= c_hub else c_hub * (a - 0.5 * c_hub)
-                    for i in range(cand, cn):
-                        f = ct[i] - tj
-                        r = cy[i] - lev1e - (b * f * f if f > 0.0 else 0.0)
-                        a = r if r >= 0.0 else -r
-                        cost += 0.5 * r * r if a <= c_hub else c_hub * (a - 0.5 * c_hub)
-                    if best_cost is None or cost < best_cost:
-                        best_cost, best_j = cost, cand
-            cand += 2
-        return 0.5 * (ct[max(best_j - 1, 0)] + ct[min(best_j, cn - 1)])
-    # sqrt / kink leave the baseline immediately: refine the model
-    # breakpoint with a sustained band crossing near it.
-    lev1 = median(cy[:j])
-    total = rise_total(ct, cy, j, kind)
-    if kind == "sqrt":
-        # The sqrt cost surface is flat in the breakpoint and biases it
-        # late; take the earliest breakpoint within tolerance of the
-        # best cost.
-        c_hub = max(2.5 * sig_r, 0.05)
-        best = huber_rise_cost(ct, cy, j, kind, c_hub)
-        if best is not None:
-            step_j = 4 if cn > 1500 else 1
-            for cand_j in range(max(3, j - 15), j, step_j):
-                cst = huber_rise_cost(ct, cy, cand_j, kind, c_hub)
-                if cst is not None and cst <= best * 1.03:
-                    j = cand_j
-                    break
-            lev1 = median(cy[:j])
-            total = rise_total(ct, cy, j, kind)
-        # The fitted curve leaves the baseline at tj itself; a band
-        # crossing only adds delay on a decelerating rise.
-        return 0.5 * (ct[max(j - 1, 0)] + ct[min(j, cn - 1)])
-    else:
-        # kink: onset from the fitted first-stage slope — the time the
-        # fitted curve leaves the baseline band. A raw band crossing
-        # is fragile when the first stage is slow.
-        tj = ct[j]
-        span = ct[-1] - tj
-        kink_t = 0.4 * span
-        s11 = s12 = s22 = s1y = s2y = 0.0
-        for i in range(j, cn):
-            d = ct[i] - tj
-            if d <= 0.0:
-                continue
-            f1 = d if d < kink_t else kink_t
-            f2 = d - kink_t if d > kink_t else 0.0
-            r = cy[i] - lev1
-            s11 += f1 * f1
-            s12 += f1 * f2
-            s22 += f2 * f2
-            s1y += f1 * r
-            s2y += f2 * r
-        det = s11 * s22 - s12 * s12
-        b1 = (s1y * s22 - s2y * s12) / det if det > 0.0 else 0.0
-        if b1 > 0.0 and total > 0.0:
-            onset_t = tj + 0.05 * total / b1
-            if onset_t > tj + 0.25 * span:
-                onset_t = tj + 0.25 * span
-            if onset_t < tj - 2.0:
-                onset_t = tj - 2.0
-            return onset_t
-        return 0.5 * (ct[max(j - 1, 0)] + ct[min(j, cn - 1)])
-    return 0.5 * (ct[max(j - 1, 0)] + ct[min(j, cn - 1)])
-
-
-# ---------- main classification ----------
-
-def classify(t_all, v_all):
-    n_all = len(t_all)
-    if n_all == 0:
-        return {"label": "insufficient_data", "onset_time": None}
-    inactive = split_inactive(v_all, t_all)
-    act_idx = [i for i in range(n_all) if not inactive[i]]
-    # Rule A: fewer than 15 active readings.
-    if len(act_idx) < 15:
-        return {"label": "insufficient_data", "onset_time": None}
-    t = [t_all[i] for i in act_idx]
-    v = [v_all[i] for i in act_idx]
-    # Rule B: active span under 14 days.
-    if t[-1] - t[0] < 14.0:
-        return {"label": "insufficient_data", "onset_time": None}
-    y = [math.log(max(x, 1e-9)) for x in v]
-    n = len(y)
-
-    # Noise scale from first differences (robust).
-    diffs = [y[i + 1] - y[i] for i in range(n - 1)]
-    sigma = max(mad_sigma(diffs) / math.sqrt(2.0), 0.02)
-
-    glitch = mark_glitches(t, y)
-    drop = drop_restart_transients(t, y, sigma)
-    keep = [i for i in range(n) if not glitch[i] and i not in drop]
-    if len(keep) < 10:
-        keep = [i for i in range(n) if not glitch[i]]
-    if len(keep) < 8:
-        return {"label": "insufficient_data", "onset_time": None}
-    ct = [t[i] for i in keep]
-    cy = [y[i] for i in keep]
-    cn = len(cy)
-    pf = Prefix(ct, cy)
-    sm = window_medians(ct, cy, 5)
-
-    sse0 = pf.sse_const(0, cn)
-    kmin = 4
-    kmax = cn - 5
-    if kmax < kmin:
-        return {"label": "insufficient_data", "onset_time": None}
-
-    k_step, sse_step = scan_step(pf, kmin, kmax)
-    k_rise, sse_rise, slope_rise = scan_rise(pf, kmin, kmax)
-    k_quad, sse_quad = scan_quad(pf, kmin, kmax)
-
-    # Robust levels at the step candidate.
-    lev1 = level(cy[:k_step])
-    lev2 = level(cy[k_step:])
-    delta = lev2 - lev1
-    # Level-noise scale: MAD of residuals around local medians.
-    resid = [cy[i] - sm[i] for i in range(cn)]
-    sig_r = max(mad_sigma(resid), sigma, 0.02)
-    pre_diffs = [cy[i + 1] - cy[i] for i in range(max(k_step - 1, 0))]
-    sig_pre = max(mad_sigma(pre_diffs) / math.sqrt(2.0), 0.02) if len(pre_diffs) >= 4 else sig_r
-
-    def se(m1, m2, s=None):
-        s = sig_pre if s is None else s
-        return 1.5 * s * math.sqrt(1.0 / max(m1, 1) + 1.0 / max(m2, 1))
-
-    se_delta = se(k_step, cn - k_step, sig_r)
-    delta_min = max(4.0 * se_delta, 0.09)
-    step_found = delta > delta_min
-
-    # --- spike scan (peak-based, independent of the step delta) ---
-    spike = find_spike(ct, cy, sm, sig_r, sig_pre)
-
-    # --- rule C: unconfirmed upward departure at the very end ---
-    tail = tail_departure(t, y, glitch, sm, keep, lev1, sig_r)
-    if tail is not None:
-        count, first_t, pre_t = tail
-        if 2 <= count <= 5:
-            mid = 0.5 * (pre_t + first_t)
-            if t[-1] - mid < 7.0:
-                earlier = step_found and ct[k_step] < first_t - 4.0
-                # A return to an earlier high regime does not trigger C.
-                tail_level = median(cy[max(0, cn - count):])
-                hi_band = tail_level - max(2.0 * sig_r, 0.08)
-                earlier_high = False
-                pre_cy = cy[:max(0, cn - count)]
-                for idx in range(len(pre_cy)):
-                    if pre_cy[idx] >= hi_band:
-                        window = pre_cy[max(0, idx - 1):idx + 3]
-                        if sum(1 for x in window if x >= hi_band - sig_r) >= 2:
-                            earlier_high = True
-                            break
-                if not earlier and not earlier_high and not restart_transient_tail(t, y, inactive, act_idx, count, sig_r):
-                    return {"label": "insufficient_data", "onset_time": None}
-
-    spike_unconfirmed = False
-    if spike is not None:
-        k1, k2, lev_s1 = spike
-        onset = onset_walkback(ct, cy, sm, k1, lev_s1, sig_r,
-                               level(cy[k1:k2]) - lev_s1, wb_hint=k2)
-        if confirmed(ct, onset):
-            return {"label": "spike_recovery", "onset_time": onset}
-        # An unconfirmed spike candidate (e.g. an early temporary block)
-        # must not mask a confirmed step or rise later in the series.
-        spike_unconfirmed = True
-
-    # --- operating-level veto: repeated returns to the old level with an
-    # unmoved lower quartile mean the median shift is a mode mix ---
-    post = cy[k_step:]
-    # Lower-quartile shift between time halves: stationary operating
-    # levels leave it unmoved wherever the step split lands.
-    t_mid = 0.5 * (ct[0] + ct[-1])
-    first_half = [cy[i] for i in range(cn) if ct[i] < t_mid]
-    second_half = [cy[i] for i in range(cn) if ct[i] >= t_mid]
-    q_pre = quantile(first_half, 0.25) if first_half else quantile(cy[:k_step], 0.25)
-    q_post = quantile(second_half, 0.25) if second_half else quantile(post, 0.25)
-    blocks, last_block_end = count_blocks(sm, quantile(cy, 0.25), sig_r)
-    # A persistent final block (a step's plateau running to the end,
-    # possibly after an early temporary block) is not a mode mix.
-    persistent_tail = last_block_end >= cn - 3
-    modes_veto = q_post - q_pre < max(2.0 * se(len(first_half), len(second_half)), 0.08) \
-        and (blocks >= 3 or (blocks >= 2 and not persistent_tail))
-
-    # --- rise candidates: robust model comparison ---
-    # Candidate rise shapes: linear, quadratic (accelerating), square
-    # root (decelerating) and two-slope (slow then fast), each continuous
-    # from the pre-onset level.
-    c_hub = max(2.5 * sig_r, 0.05)
-    step_cost = huber_two_const(cy, k_step, c_hub)
-    med_cy = median(cy)
-    const_cost = sum(huber(x - med_cy, c_hub) for x in cy)
-    rise_cands = []
-    seed_lin = k_rise if k_rise is not None else k_step
-    # Least-squares gate: when neither rise scan beats the step scan,
-    # the robust rise search cannot win either — skip it (flat and
-    # plain-step cases stay fast at n=30000).
-    sse_const = pf.sse_const(0, cn) if hasattr(pf, "sse_const") else None
-    rise_plausible = True
-    if sse_rise is not None and sse_step is not None:
-        best_rise_sse = min(x for x in (sse_rise, sse_quad) if x is not None) \
-            if sse_quad is not None else sse_rise
-        if step_found:
-            rise_plausible = best_rise_sse < 0.99 * sse_step
-        elif sse_const:
-            rise_plausible = best_rise_sse < 0.95 * sse_const
-    # Candidate search on a thinned series when the case is large: the
-    # robust cost of every candidate is O(n), and the 1.2s case cap
-    # leaves no room for hundreds of full-length evaluations at
-    # n=30000. Breakpoints map back to the full series, where costs
-    # and onsets are computed exactly.
-    if rise_plausible and cn > 1500:
-        stride = cn // 1500 + 1
-        idx2 = list(range(0, cn, stride))
-        if idx2[-1] != cn - 1:
-            idx2.append(cn - 1)
-        ct2 = [ct[i] for i in idx2]
-        cy2 = [cy[i] for i in idx2]
-        pmed2 = prefix_medians(cy2)
-        pmed_full = prefix_medians(cy)
-        seed2 = min(range(len(idx2)), key=lambda i: abs(idx2[i] - seed_lin))
-        thin_cands = []
-        for kind in ("lin", "quad", "sqrt", "kink"):
-            seeds = [seed2, coarse_seed(ct2, cy2, kind, c_hub, pmed2)]
-            if kind == "quad" and k_quad is not None:
-                seeds.append(min(range(len(idx2)), key=lambda i: abs(idx2[i] - k_quad)))
-            for seed in seeds:
-                if seed is None:
-                    continue
-                j2 = huber_refine(ct2, cy2, seed, kind, c_hub, pmed2)
-                if j2 is None:
-                    continue
-                thin_cands.append((kind, idx2[j2], huber_rise_cost(ct2, cy2, j2, kind, c_hub, pmed2)))
-        thin_cands = [c for c in thin_cands if c[2] is not None]
-        for kind in ("lin", "quad", "sqrt", "kink"):
-            same = [c for c in thin_cands if c[0] == kind]
-            if not same:
-                continue
-            _k, jf, _tc = min(same, key=lambda c: c[2])
-            rise_cands.append((kind, jf, huber_rise_cost(ct, cy, jf, kind, c_hub, pmed_full)))
-    elif rise_plausible:
-        pmed_full = prefix_medians(cy)
-        for kind in ("lin", "quad", "sqrt", "kink"):
-            seeds = [seed_lin, coarse_seed(ct, cy, kind, c_hub, pmed_full)]
-            if kind == "quad" and k_quad is not None:
-                seeds.append(k_quad)
-            for seed in seeds:
-                if seed is None:
-                    continue
-                j = huber_refine(ct, cy, seed, kind, c_hub, pmed_full)
-                if j is not None:
-                    rise_cands.append((kind, j, huber_rise_cost(ct, cy, j, kind, c_hub, pmed_full)))
-    rise_cands = [c for c in rise_cands if c[2] is not None]
-    if rise_cands and not modes_veto:
-        rise_kind, rise_j, rise_cost = min(rise_cands, key=lambda c: c[2])
-        # The two-slope model has an extra parameter and can absorb a
-        # pre-onset drift as its first stage; it must win decisively.
-        if rise_kind == "kink":
-            others = [c for c in rise_cands if c[0] != "kink"]
-            if others:
-                okind, oj, ocost = min(others, key=lambda c: c[2])
-                if ocost <= rise_cost / 0.97:
-                    rise_kind, rise_j, rise_cost = okind, oj, ocost
-        total = rise_total(ct, cy, rise_j, rise_kind)
-        se_tot = se(rise_j, cn - rise_j, sig_r)
-        rise_ok = False
-        strong_rise = False
-        if step_found and rise_cost < step_cost * 0.98:
-            rise_ok = True
-            strong_rise = rise_cost < step_cost * 0.85
-        if not step_found and rise_cost < const_cost * 0.90 \
-                and total > max(5.0 * se_tot, 0.15):
-            rise_ok = True
-        if rise_ok:
-            # Shape check by post-segment curvature: cost alone can let
-            # a decelerating model mimic an accelerating rise's steep
-            # tail (and vice versa), which wrecks the onset. Anchor the
-            # quartiles at the earliest plausible breakpoint so a late
-            # candidate cannot dilute the curvature.
-            j_anchor = min(c[1] for c in rise_cands if c[2] <= rise_cost * 1.15)
-            post_span_c = ct[-1] - ct[j_anchor]
-            qlev = []
-            for qq in range(4):
-                lo_t = ct[j_anchor] + 0.25 * qq * post_span_c
-                hi_t = ct[j_anchor] + 0.25 * (qq + 1) * post_span_c
-                vals = [cy[i] for i in range(j_anchor, cn) if lo_t <= ct[i] <= hi_t]
-                qlev.append(median(vals) if vals else None)
-            if all(x is not None for x in qlev) and total > 0:
-                curv = (qlev[3] - qlev[2]) - (qlev[1] - qlev[0])
-                pref = None
-                if curv > 0.15 * total:
-                    pref = "quad"
-                elif curv < -0.15 * total:
-                    pref = "sqrt"
-                else:
-                    pref = "lin"
-                if pref is not None and pref != rise_kind \
-                        and not (rise_kind == "kink" and pref == "lin"):
-                    alt = [c for c in rise_cands if c[0] == pref]
-                    if alt:
-                        akind, aj, acost = min(alt, key=lambda c: c[2])
-                        if acost <= rise_cost * 1.02:
-                            rise_kind, rise_j = akind, aj
-            # The level must keep climbing well past the onset: a step's
-            # post segment is flat, so its mid-post level already
-            # matches its end level; every genuine rise shape is still
-            # well below its end level at mid-post.
-            m_end = max(5, cn // 8)
-            lev_end = level(cy[cn - m_end:])
-            post_span = ct[-1] - ct[rise_j]
-            mid_lo = ct[rise_j] + 0.40 * post_span
-            mid_hi = ct[rise_j] + 0.65 * post_span
-            mid_vals = [cy[i] for i in range(rise_j, cn) if mid_lo <= ct[i] <= mid_hi]
-            if len(mid_vals) < 3:
-                mid_vals = [cy[i] for i in range(rise_j, cn)
-                            if ct[rise_j] + 0.30 * post_span <= ct[i] <= ct[rise_j] + 0.70 * post_span]
-            lev_mid_post = level(mid_vals) if mid_vals else lev_end
-            se_tail = se(max(len(mid_vals), 3), m_end, sig_r)
-            total = rise_total(ct, cy, rise_j, rise_kind)
-            # A decisive cost win needs no corroboration; the mid-level
-            # test guards only marginal wins (a step's flat post
-            # segment can mimic a rise in cost by a hair).
-            if (strong_rise or lev_end - lev_mid_post > max(2.0 * se_tail, 0.20 * total)) \
-                    and lev_end >= lev_mid_post - 2.0 * se_tail:
-                onset = rise_onset(ct, cy, sm, rise_kind, rise_j, sig_r)
-                if confirmed(ct, onset):
-                    return {"label": "sustained_rise", "onset_time": onset}
-                return {"label": "insufficient_data", "onset_time": None}
-
-    if not step_found or modes_veto:
-        if spike_unconfirmed:
-            return {"label": "insufficient_data", "onset_time": None}
-        return {"label": "no_change", "onset_time": None}
-
-    j_star = edge_seed(ct, cy, sig_r)
-    seed = j_star if j_star is not None else k_step
-    onset = onset_walkback(ct, cy, sm, seed, lev1, sig_r, delta)
-    if confirmed(ct, onset):
-        return {"label": "step_stable", "onset_time": onset}
-    return {"label": "insufficient_data", "onset_time": None}
-
-
-def confirmed(ct, onset_time):
-    """Confirmed-change support around an onset time: at least 6 readings
-    strictly before onset spanning 10 days, at least 7 at/after onset
-    spanning 14 days."""
-    pre = [x for x in ct if x < onset_time]
-    post = [x for x in ct if x >= onset_time]
-    if len(pre) < 6 or len(post) < 7:
-        return False
-    return (pre[-1] - pre[0] >= 10.0) and (post[-1] - post[0] >= 14.0)
-
-
-def find_spike(ct, cy, sm, sig_r, sig_pre):
-    """Locate a spike: an elevated middle segment with recovery to near
-    the baseline. Returns (k1, k2, lev1) or None."""
-    cn = len(cy)
-    # A narrow spike (two elevated readings) is invisible to a
-    # 5-reading median; detect and delineate on a 3-reading median.
-    sm3 = window_medians(ct, cy, 3)
-    p = max(range(cn), key=lambda i: sm3[i])
-    base0 = median(cy[:max(6, cn // 4)])
-    band = base0 + max(2.0 * sig_r, 0.08)
-    if sm3[p] <= band:
-        return None
-    k1 = p
-    while k1 > 0 and sm3[k1 - 1] > band:
-        k1 -= 1
-    if k1 < 3:
-        return None
-    lev1 = median(cy[:k1])
-    # Recovery is where the smoothed series falls back toward the
-    # pre-spike level (relative band: cycles can hold the absolute
-    # level above the detection band near the end).
-    rec_band = lev1 + 0.35 * (sm3[p] - lev1)
-    k2 = p
-    while k2 < cn - 1 and not (sm3[k2] <= rec_band and sm3[k2 + 1] <= rec_band):
-        k2 += 1
-    if k2 - k1 < 2 or cn - k2 < 3:
-        return None
-    lev_mid = median(cy[k1:k2])
-    lev_rec = median(cy[k2:])
-    elev = lev_mid - lev1
-    dur = ct[k2] - ct[k1]
-
-    def se(m1, m2):
-        # sig_r (residual scale around local medians) already removes
-        # slow cycles; the pre-segment difference scale does not.
-        return 1.5 * sig_r * math.sqrt(1.0 / max(m1, 1) + 1.0 / max(m2, 1))
-
-    if elev <= max(4.0 * se(k1, k2 - k1), 0.15):
-        return None
-    if dur < 1.5:
-        return None
-    if lev_rec - lev1 >= max(3.5 * se(k1, cn - k2), 0.35 * elev):
-        return None
-    if lev_mid - lev_rec <= max(3.5 * se(k2 - k1, cn - k2), 0.25 * elev):
-        return None
-    # Operating-level veto: several separated elevated blocks with an
-    # unmoved lower quartile are recurring modes, not one spike. A block
-    # counts only when its peak is a real elevation, so noise wiggles
-    # above the band cannot trigger the veto.
-    blocks, _last_end = count_blocks(sm, lev1, sig_r)
-    if blocks >= 3:
-        q_pre = quantile(cy[:k1], 0.25)
-        q_post = quantile(cy[k1:], 0.25)
-        if q_post - q_pre < max(2.0 * se(k1, cn - k1), 0.08):
-            return None
-    return k1, k2, lev1
-
-
-def edge_seed(ct, cy, sig_r):
-    """Local-contrast edge detector: the index whose 12-reading median
-    contrast is most significant. Robust when the global two-constant
-    split is biased by segment-length imbalance."""
-    cn = len(cy)
-    w = 8 if cn < 60 else 12
-    best_j, best_s = None, None
-    for j in range(5, cn - 4):
-        a = cy[max(0, j - w):j]
-        b = cy[j:j + w]
-        if len(a) < 4 or len(b) < 4:
-            continue
-        d = median(b) - median(a)
-        s = 1.5 * sig_r * math.sqrt(1.0 / len(a) + 1.0 / len(b))
-        score = d / max(s, 1e-9)
-        if best_s is None or score > best_s:
-            best_s, best_j = score, j
-    if best_j is None or best_s < 3.0:
-        return None
-    return best_j
-
-
-def onset_walkback(ct, cy, sm, k, lev1, sig_r, delta, wb_hint=None):
-    """Local onset refinement. First re-fit the split on a window around the
-    scan candidate with robust (median/Huber) costs, then take the first
-    sustained crossing of a band set from the local pre-onset level and
-    noise. Onset is the midpoint of the bracket between the last in-band
-    and first above-band reading. wb_hint caps the refit window (for a
-    spike, the recovery start, so the window holds baseline + spike only)."""
-    cn = len(cy)
-    wa = max(0, k - 30)
-    wb = min(cn, k + 30)
-    if wb_hint is not None:
-        wb = min(wb, wb_hint)
-    c_hub = max(2.5 * sig_r, 0.05)
-    best_j, best_c = k, None
-    for j in range(max(wa + 2, 2), min(wb - 2, cn - 2) + 1):
-        l1 = median(cy[wa:j])
-        l2 = median(cy[j:wb])
-        c = sum(huber(cy[i] - l1, c_hub) for i in range(wa, j)) \
-            + sum(huber(cy[i] - l2, c_hub) for i in range(j, wb))
-        if best_c is None or c < best_c:
-            best_c, best_j = c, j
-    j0 = best_j
-    pre = cy[max(0, j0 - 14):j0]
-    # Lower quartile resists contamination when the refit split sits
-    # inside the post segment.
-    lev_loc = quantile(pre, 0.25) if pre else lev1
-    if len(pre) >= 5:
-        pre_d = [pre[i + 1] - pre[i] for i in range(len(pre) - 1)]
-        sig_loc = max(mad_sigma(pre_d) / math.sqrt(2.0), 0.02)
-    else:
-        sig_loc = sig_r
-    post_loc = cy[j0:min(cn, j0 + 14)]
-    d_loc = (median(post_loc) - lev_loc) if post_loc else delta
-    # The refit split j0 is the onset index; adjust it only across the
-    # transition itself. Walking back over a threshold at 35% of the
-    # jump crosses a finite ramp toward its start, but stops at a
-    # gradual pre-step drift, which never reaches that height.
-    thr = lev_loc + max(2.0 * sig_loc, 0.35 * d_loc)
-    j = j0
-    dips = 0
-    while j > 1:
-        if cy[j - 1] > thr:
-            j -= 1
-        elif dips < 1 and j > 2 and cy[j - 2] > thr:
-            dips += 1
-            j -= 1
-        else:
-            break
-    fwd = 0
-    while j < cn - 1 and cy[j] <= thr and fwd < 6:
-        j += 1
-        fwd += 1
-    if j <= 0:
-        return ct[0]
-    return 0.5 * (ct[j - 1] + ct[j])
-
-
-def onset_rise(ct, cy, sm, k, sig_r):
-    """Onset of a rise: intersect the local pre-rise baseline with a line
-    fitted to the early part of the climb. A breakpoint fit over the whole
-    rise is biased early when the rise accelerates, and a band crossing
-    chases a noisy baseline; the early-climb line extrapolated back to the
-    baseline lands where the departure began."""
-    cn = len(cy)
-    lev1 = median(cy[:k]) if k >= 3 else median(cy[max(0, k - 6):min(cn, k + 8)])
-    start = None
-    for i in range(max(0, k - 6), cn - 1):
-        if sm[i] > lev1 + max(2.0 * sig_r, 0.06) and sm[i + 1] > lev1 + max(2.0 * sig_r, 0.06):
-            start = i
-            break
-    pts = []
-    total = rise_total(ct, cy, k, "lin")
-    if total > 0:
-        # Fit the line on the middle of the climb, starting where the
-        # smoothed series sustainably enters that band: pre-onset cycle
-        # upswings sit below it and cannot shallow the slope.
-        lo_band = lev1 + 0.15 * total
-        start2 = None
-        for i in range(max(0, k - 4), cn - 1):
-            if sm[i] > lo_band and sm[i + 1] > lo_band:
-                start2 = i
-                break
-        if start2 is not None:
-            pts = [i for i in range(start2, cn)
-                   if lo_band <= cy[i] <= lev1 + 0.70 * total]
-    if len(pts) < 3 and start is not None:
-        for i in range(start, cn):
-            if sm[i] > lev1 + 0.8:
-                break
-            if ct[i] >= ct[k] - 2.0 and cy[i] <= lev1 + 0.55:
-                pts.append(i)
-    if len(pts) >= 3:
-        m = len(pts)
-        st = sum(ct[i] for i in pts)
-        sy = sum(cy[i] for i in pts)
-        stt = sum(ct[i] * ct[i] for i in pts)
-        sty = sum(ct[i] * cy[i] for i in pts)
-        den = m * stt - st * st
-        if den > 1e-12:
-            slope = (m * sty - st * sy) / den
-            if slope > 0:
-                inter = (sy - slope * st) / m
-                t_star = (lev1 - inter) / slope
-                lo = ct[k] - 4.0
-                hi = ct[k] + 12.0
-                return max(ct[0], min(ct[-1], max(lo, min(hi, t_star))))
-    k = max(1, min(k, cn - 1))
-    return 0.5 * (ct[k - 1] + ct[k])
-
-
-def tail_departure(t, y, glitch, sm, keep, lev1, sig_r):
-    """Detect an upward departure confined to the tail (rule C). The
-    baseline is the local level just before the tail, so a flat series
-    whose early level sits slightly below its late level is not mistaken
-    for a departure. The smoothed cleaned series defines the elevated
-    suffix; the count is of elevated readings with glitches excluded,
-    while the returned times use the full active timestamps. Returns
-    (count, first_elevated_time, last_pre_departure_time) or None."""
-    cn = len(sm)
-    if cn < 8:
-        return None
-    cy = [y[i] for i in keep]
-    ct = [t[i] for i in keep]
-    # Local baseline from the readings before the last stretch.
-    base = median(cy[max(0, cn - 16):max(1, cn - 6)])
-    band_sm = base + max(2.0 * sig_r, 0.08)
-    band_raw = base + max(2.2 * sig_r, 0.09)
-    s = cn
-    dips = 0
-    while s > 0:
-        if sm[s - 1] > band_sm:
-            s -= 1
-        elif dips < 1 and s > 1 and sm[s - 2] > band_sm:
-            dips += 1
-            s -= 1
-        else:
-            break
-    if s == cn or s == 0:
-        return None
-    # The smoothed suffix can start one reading late when the tail holds
-    # only two elevated readings; extend over contiguous raw elevations.
-    while s > 0 and cy[s - 1] > band_raw:
-        s -= 1
-    # Count the trailing elevated run (one dip allowed), so stray noise
-    # readings above the band before the departure are not counted and
-    # do not pull the midpoint early.
-    elevated = []
-    dips = 0
-    i = cn - 1
-    while i >= s:
-        if cy[i] > band_raw:
-            elevated.append(i)
-        elif dips < 1 and i > s and cy[i - 1] > band_raw:
-            dips += 1
-        else:
-            break
-        i -= 1
-    elevated.reverse()
-    if not elevated:
-        return None
-    f = elevated[0]
-    # the segment before the suffix must sit at baseline (a departure,
-    # not the continuation of an earlier elevation)
-    pre_med = median(cy[max(0, s - 8):s])
-    if pre_med > band_sm:
-        return None
-    first_t = ct[f]
-    pre_t = t[keep[f] - 1] if keep[f] > 0 else ct[f]
-    return len(elevated), first_t, pre_t
-
-
-def restart_transient_tail(t, y, inactive, act_idx, count, sig_r):
-    """True when the tail elevation sits right after an inactive gap and
-    decays — a restart transient, which does not trigger rule C."""
-    n = len(t)
-    tail_vals = y[n - count:]
-    if len(tail_vals) < 2:
-        return False
-    base = median(y[max(0, n - count - 10):n - count]) if n - count > 0 else tail_vals[0]
-    elevation = median(tail_vals) - base
-    decays = tail_vals[0] - tail_vals[-1] > max(3.0 * sig_r, 0.25 * elevation)
-    # gap before the tail: previous active reading far away, or inactive
-    # readings immediately before the tail in the full series
-    first_tail_pos = act_idx[n - count]
-    gap = False
-    if n - count > 0:
-        gap = t[n - count] - t[n - count - 1] >= 4.0
-    if first_tail_pos > 0 and inactive[first_tail_pos - 1]:
-        gap = True
-    return decays and gap
-
-
-# ---------- IO ----------
-
-def solve_one(payload):
-    t = [float(x) for x in payload["timestamps"]]
-    v = [float(x) for x in payload["values"]]
-    return classify(t, v)
-
-
+from math import*
+import json,os
+from bisect import bisect_left as B
+N=len;X=range;S=sum
+def M(a):
+ b=sorted(a);n=N(b);return b[n//2]if n%2 else(b[n//2-1]+b[n//2])/2
+def Q(a,q):
+ b=sorted(a);return b[min(N(b)-1,max(0,int(q*N(b))))]
+def D(a):
+ if not a:return 0.
+ m=M(a);return M([abs(x-m)for x in a])*1.4826
+def H(r,c):
+ a=abs(r);return r*r/2 if a<=c else c*(a-c/2)
+def L(w,p,c):return S(H(w[i]-p[i],c)for i in X(N(w)))
+def AV(a):return S(a)/N(a)
+def SM(w,j,c):return L(w,[AV(w[:j])]*j+[AV(w[j:])]*(N(w)-j),c)
+def P(T,V):
+ n=N(T);Y=[log(max(v,1e-12))for v in V]
+ def YM(c):return M([Y[i]for i in c])
+ def TT(c):return sorted(T[i]for i in c)
+ o=sorted(X(n),key=lambda i:Y[i]);cl=[];cu=[o[0]]
+ for k in X(1,n):
+  if Y[o[k]]-Y[o[k-1]]>.6:cl.append(cu);cu=[]
+  cu.append(o[k])
+ cl.append(cu);rf=[]
+ for c in cl:
+  st=[c]
+  while st:
+   cc=st.pop()
+   if N(cc)>=8:
+    g,k=max((Y[cc[k+1]]-Y[cc[k]],k)for k in X(N(cc)-1))
+    if g>.35 and k+1>=3 and N(cc)-k-1>=3:st.append(cc[:k+1]);st.append(cc[k+1:]);continue
+   rf.append(cc)
+ lv0=[c for c in rf if N(c)>=3];out=[i for c in rf if N(c)<3 for i in c]
+ if not lv0:return Y,list(T),list(X(n))
+ lv=sorted(lv0,key=lambda c:YM(c));lm=[YM(c)for c in lv]
+ tg={}
+ for li,c in enumerate(lv):
+  for i in c:tg[i]=li
+ sq=sorted(X(n),key=lambda i:T[i]);rm=list(X(N(lv)))
+ while rm:
+  li=rm[0];l0=lm[li];runs=[];cu=None
+  for i in sq:
+   if tg.get(i,-1)==li:
+    if cu is None:cu=[T[i],T[i],1]
+    else:cu[1]=T[i];cu[2]+=1
+   elif cu is not None:runs.append(cu);cu=None
+  if cu is not None:runs.append(cu)
+  fl=False
+  for r0,r1,rc in runs:
+   if rc<3 or r1-r0<4:continue
+   af=[tg.get(i,-1)for i in sq if T[i]>r1];ha=af[0]if af else-1
+   hs=(max(T[i]for i in lv[ha])-min(T[i]for i in lv[ha]))if ha>li else 0
+   nb=S(1 for i in lv[ha]if T[i]<r0)if ha>li else 0
+   rh=ha>li and N(lv[ha])>=7 and lm[ha]-l0>1.3 and(nb>=3 or(r0>T[sq[0]]and r0-T[sq[0]]<6 and nb>=1 and S(1 for i in lv[ha]if r1<T[i]<=r1+14)>=4 and r1-r0<=30 and(ha<=li or min(Y[i]for i in lv[ha])-max(Y[i]for i in lv[li])>.9)))and(N(lv[ha])>=N(lv[li])or hs>=30)
+   rs=[Y[i]for i in sq if r1<T[i]<=r1+14]
+   sh=r0==T[sq[0]]and N(rm)>1 and rs and M(rs)-l0>1.7
+   hl=max((T[i]for h in rm[1:]for i in lv[h]),default=-1);tp=rm[-1]
+   hf=min((T[i]for h in rm[1:]for i in lv[h]),default=0);hc=S(N(lv[h])for h in rm[1:])
+   eh=r1==T[sq[-1]]and N(rm)>1 and lm[tp]-l0>1.3 and hc>=4 and hl-hf>=6 and hl<r0 and min(T[i]for i in lv[li])>hf
+   ee=runs[0][0]==T[sq[0]]and runs[-1][1]==T[sq[-1]]and N(rm)>1 and lm[tp]-l0>1.5 and N(lv[tp])>=4 and hl<runs[-1][0]
+   mh=any(lm[h]-l0>1.42 and 4<=N(lv[h])<=8 and(max(T[i]for i in lv[h])-min(T[i]for i in lv[h]))<25 and N(lv[li])>2*N(lv[h])and min(Y[i]for i in lv[h])-max(Y[i]for i in lv[li])>.8 and S(1 for i in lv[li]if T[i]>max(T[j]for j in lv[h]))>=3 for h in rm[1:])
+   if rh or sh or eh or ee or mh:fl=True;break
+  if not fl:break
+  rm.pop(0)
+ lk=[lv[i]for i in rm]or lv
+ bg=[c for c in lk if N(c)>=4 and((max(T[i]for i in c)-min(T[i]for i in c))>=7 or N(c)>=max(8,int(.15*n)))]or lk
+ hm=M([Y[i]for i in bg[-1]]);al=set()
+ for c in lk:
+  l1=YM(c);lt=TT(c)
+  if hm-l1<=1.35:al.update(c);continue
+  hi=[i for cc in lk if YM(cc)>l1 for i in cc]
+  tt2=TT(bg[-1]);hr=tt2[max(0,int(.05*N(tt2)))]
+  s2=sorted([(T[i],0)for i in c]+[(T[i],1)for i in hi])
+  rn=S(1 for k in X(N(s2))if s2[k][1]==1 and(k==0 or s2[k-1][1]==0))
+  rt=lt[0]<hr and lt[-1]>tt2[-1]and rn<=2
+  bf=S(1 for t in lt if t<=hr)/N(lt)
+  cf=N(c)>=6 and lt[-1]-lt[0]>=10 and bf>=.9 and N(bg[-1])>=7 and tt2[-1]-hr>=14 and hm-l1<=2.6
+  if rt or cf:al.update(c)
+ kl=[YM(c)for c in lk];kt=[TT(c)for c in lk]
+ kn=[min(Y[i]for i in c)for c in lk];kx=[max(Y[i]for i in c)for c in lk]
+ ch=True
+ while ch:
+  ch=False;ai=[k for k,c in enumerate(lk)if c and c[0]in al]
+  for k,c in enumerate(lk):
+   if not c or c[0]in al:continue
+   for a in ai:
+    gp=(kn[a]-kx[k])if kl[a]>kl[k]else(kn[k]-kx[a])
+    if gp<.8:
+     gp2=min(abs(kt[k][0]-kt[a][-1]),abs(kt[a][0]-kt[k][-1]))
+     if(kt[k][0]<=kt[a][-1]and kt[a][0]<=kt[k][-1])or gp2<10:al.update(c);ch=True;break
+ at=[T[i]for i in al];an,ax=(min(at),max(at))if at else(T[0],T[-1])
+ ats=list(at)
+ for i in out:
+  if Y[i]>=hm-1.35 or an<T[i]<ax:ats.append(T[i])
+ ats.sort()
+ tr=sorted(al|{i for i in out if Y[i]>=hm-1.35},key=lambda i:T[i])
+ kp=[];ty=[Y[i]for i in tr]
+ for k,i in enumerate(tr):
+  if 0<k<N(tr)-1:
+   d1=ty[k]-ty[k-1];d2=ty[k]-ty[k+1]
+   if(d1>.8 and d2>.8)or(d1<-.8 and d2<-.8):continue
+  kp.append(i)
+ tt=[T[i]for i in kp];yy=[Y[i]for i in kp];dr=set()
+ for k in X(1,N(tt)):
+  if tt[k]-tt[k-1]>6:
+   sg=[j for j in X(k,N(tt))if tt[j]<tt[k]+14]
+   hd=[j for j in sg if tt[j]<tt[k]+4];tl=[yy[j]for j in sg if tt[j]>=tt[k]+4]
+   if hd and N(tl)>=3:
+    rf2=M(tl)
+    if yy[hd[0]]>rf2+.22 and yy[hd[-1]]<yy[hd[0]]-.05:
+     for j in hd:
+      if yy[j]>rf2+.15:dr.add(j)
+ kp=[i for k,i in enumerate(kp)if k not in dr]
+ return Y,ats,kp
+def W(T,Y):
+ sp=T[-1]-T[0];wd=min(4.,max(2.,sp/45));wd=max(wd,sp/140)if sp>0 else 1.
+ bn={}
+ for t,v in zip(T,Y):bn.setdefault(int((t-T[0])/wd),[]).append((t,v))
+ wt=[];wy=[]
+ for k in sorted(bn):
+  b=bn[k];sv=sorted(x[1]for x in b);wt.append(M([x[0]for x in b]));wy.append(sv[min(N(sv)-1,int(.6*N(sv)))])
+ return wt,wy,wd
+def F(wt,wy,bs):
+ pn=bs[0][1];L1=M(wy[:pn])if pn else wy[0]
+ fs=[[f(t)for t in wt]for f,_ in bs];m=N(fs);n=N(wt)
+ A=[[S(fs[a][i]*fs[b][i]for i in X(n))for b in X(m)]for a in X(m)]
+ r=[S(fs[a][i]*(wy[i]-L1)for i in X(n))for a in X(m)]
+ if m==1:
+  if A[0][0]<=0:return None
+  bb=[r[0]/A[0][0]]
+ else:
+  dt=A[0][0]*A[1][1]-A[0][1]*A[1][0]
+  if abs(dt)<1e-12:return None
+  bb=[(r[0]*A[1][1]-r[1]*A[0][1])/dt,(r[1]*A[0][0]-r[0]*A[1][0])/dt]
+ return L1,bb,[L1+S(bb[a]*fs[a][i]for a in X(m))for i in X(n)]
+def RF(wt,wy,t0,ww,c,it):
+ w=N(wt);g=[min(1.,max(0.,(t-t0)/ww))for t in wt]
+ s00=S((1-x)**2 for x in g);s01=S((1-x)*x for x in g);s11=S(x*x for x in g)
+ r0=S((1-g[i])*wy[i]for i in X(w));r1=S(g[i]*wy[i]for i in X(w))
+ dt=s00*s11-s01*s01
+ if dt<=0:return None
+ a1=(r0*s11-r1*s01)/dt;a2=(r1*s00-r0*s01)/dt;ok=True
+ for _ in X(it):
+  p2=[a1*(1-g[i])+a2*g[i]for i in X(w)]
+  wq=[min(1.,c/max(abs(wy[i]-p2[i]),1e-9))for i in X(w)]
+  s00=S(wq[i]*(1-g[i])**2 for i in X(w));s01=S(wq[i]*(1-g[i])*g[i]for i in X(w));s11=S(wq[i]*g[i]*g[i]for i in X(w))
+  r0=S(wq[i]*(1-g[i])*wy[i]for i in X(w));r1=S(wq[i]*g[i]*wy[i]for i in X(w))
+  dt=s00*s11-s01*s01
+  if dt<=0:ok=False;break
+  a1=(r0*s11-r1*s01)/dt;a2=(r1*s00-r0*s01)/dt
+ return L(wy,[a1*(1-g[i])+a2*g[i]for i in X(w)],c),a1,a2,ok
+def G(T,Y):
+ if N(T)<13:return None,None
+ wt,wy,wd=W(T,Y);w=N(wt)
+ if w<8:return None,None
+ E=[Q(wy[max(0,i-2):i+3],.7)for i in X(w)]
+ se_=max(D([E[i+1]-E[i]for i in X(w-1)])/sqrt(2),.015)
+ sw=max(D([wy[i+1]-wy[i]for i in X(w-1)])/sqrt(2),.015)
+ c=max(2.5*sw,.05);F0=L(wy,[AV(wy)]*w,c)
+ def gm(j):
+  tj=(wt[j-1]+wt[j])/2 if 0<j<w else wt[0];k=B(T,tj)
+  return tj,k>=6 and N(T)-k>=7 and(T[k-1]-T[0]>=10 if k>=2 else False)and(T[-1]-T[k]>=14 if N(T)-k>=2 else False)
+ se=lambda a,b:sw*sqrt(1/max(a,1)+1/max(b,1))*2.
+ bs_=None;br=None;bk=None;bp=None
+ pe=[0.];pe2=[0.]
+ for v in E:pe.append(pe[-1]+v);pe2.append(pe2[-1]+v*v)
+ def s2e(a,b):
+  if b<=a:return 0.
+  s=pe[b]-pe[a];return pe2[b]-pe2[a]-s*s/(b-a)
+ sc=[]
+ for j in X(2,w-3):
+  tj,ok=gm(j)
+  if not ok:continue
+  L1=AV(wy[:j]);L2=AV(wy[j:]);Ls=SM(wy,j,c)
+  cd=(Ls,"step",tj,L2-L1,j,(L1,L2))
+  if bs_ is None or Ls<bs_[0]:bs_=cd
+  if bp is None or Ls<bp:bp=Ls
+  for ww in(3.,6.,10.,16.,24.,36.):
+   rf=RF(wt,wy,tj,ww,c,2 if w<=80 else 1)
+   if rf is None:continue
+   Lr,a1,a2,ok=rf;cd=(Lr,"ramp",tj,a2-a1,j,(a1,a2,ww))
+   if bs_ is None or Lr<bs_[0]:bs_=cd
+  ps2=wt[-1]-tj
+  sh=[("lin",[lambda t,tj=tj:max(0.,t-tj)]),("sqrt",[lambda t,tj=tj:sqrt(max(0.,t-tj))]),("quad",[lambda t,tj=tj,S=ps2:max(0.,t-tj)/S,lambda t,tj=tj,S=ps2:(max(0.,t-tj)/S)**2]),("hinge",[lambda t,tj=tj,k=.4*ps2:min(max(0.,t-tj),k),lambda t,tj=tj,k=.4*ps2:max(0.,t-tj-k)])]
+  for nm,fs in sh:
+   r=F(wt,wy,[(f,j)for f in fs])
+   if not r:continue
+   L1r,bb,pr=r
+   if nm=="quad"and(bb[0]<0 or bb[1]<0):
+    kf=fs[1]if bb[0]<0 else fs[0];r=F(wt,wy,[(kf,j)])
+    if not r or r[1][0]<=0:continue
+    L1r,bb,pr=r;bb=(0.,bb[0])if kf is fs[1]else(bb[0],0.)
+   if nm=="hinge"and bb[1]>0 and bb[0]<.3*bb[1]:continue
+   if nm=="hinge"and(bb[0]<0 or bb[1]<0):
+    if bb[0]<0 and bb[1]<=0:continue
+    kf=fs[1]if bb[0]<0 else fs[0];r=F(wt,wy,[(kf,j)])
+    if not r:continue
+    L1r,bb,pr=r
+    if bb[0]<=0:continue
+   elif bb[0]<=0:continue
+   Lr=L(wy,pr,c);cd=(Lr,nm,tj,pr[-1]-L1r,j,(L1r,tuple(bb)))
+   if br is None or Lr<br[0]:br=cd
+  for m in X(j+2,w-2):
+   if wt[-1]-wt[m]<4:continue
+   tm=(wt[m-1]+wt[m])/2
+   if B(T,tm)-B(T,tj)<3 or N(T)-B(T,tm)<3:continue
+   if wt[m-1]-wt[j]<1.0:continue
+   sc.append((s2e(0,j)+s2e(j,m)+s2e(m,w),j,m))
+ sc.sort(key=lambda x:x[0])
+ ce=max(2.5*se_,.05);F0e=L(E,[AV(E)]*w,ce);sec=[]
+ for _,j,m in sc[:40]:
+  tj,ok=gm(j)
+  if not ok:continue
+  L1=AV(E[:j]);Lp=AV(E[j:m]);L3=AV(E[m:])
+  Ls=L(E,[L1]*j+[Lp]*(m-j)+[L3]*(w-m),ce)
+  cd=(Ls,"spike",tj,Lp-L1,j,(L1,Lp,L3,m));sec.append(cd)
+  if bk is None or Ls<bk[0]:bk=cd
+ def t3(j):
+  sp=wt[-1]-wt[j];gs=[[],[],[]]
+  for i in X(j,w):gs[0 if wt[i]<wt[j]+sp/3 else 1 if wt[i]<wt[j]+2*sp/3 else 2].append(E[i])
+  return[Q(g,.65)if g else None for g in gs]
+ def ps(cd,fm):
+  if cd is None:return False
+  Ls,nm,tj,ef,j,pr=cd;s=se(j,w-j);s2=se_*sqrt(1/max(j,1)+1/max(w-j,1))*2
+  if fm=="spike":
+   if ef<max(.18,3*s2):return False
+   if F0e-Ls<max(.06,45*se_*se_):return False
+   L1,Lp,L3,m=pr
+   if Lp-L3<max(.14,2.5*s2):return False
+   if L3-L1>.65*ef:return False
+   pq=Q(wy[:j],.65);pk=Q(wy[j:m],.85);rq=Q(wy[m:],.6)
+   if pk-pq<max(.2,2.5*s2):return False
+   if Lp-L1<.2:return False
+   if rq-pq>.4*(pk-pq):return False
+   if pk-rq<max(.18,2*s2):return False
+   ow=wy[:j]+wy[m:]
+   if ow and max(ow)>=pk-.08:return False
+   return True
+  if ef<max(.15,3*s):return False
+  if F0-Ls<30*max(se_,.35*sw)**2+.01:return False
+  th=t3(j);pq=Q(E[:j],.65);eq=Q(E[j:],.65)-pq
+  pw=Q(wy[:j],.65);ew=Q(wy[j:],.65)-pw
+  if ew<(max(.1,2.5*s2)if fm=="step"else max(.07,2*s2)):return False
+  if fm=="step":
+   if Q(wy[j:],.2)-Q(wy[:j],.2)<.45*ew:return False
+  else:
+   spw=wt[-1]-wt[j];g2=[wy[i]for i in X(j,w)if wt[i]>=wt[j]+2*spw/3]
+   if not g2 or Q(g2,.2)-Q(wy[:j],.2)<.45*ew or Q(g2,.35)-Q(wy[:j],.35)<.5*ew:return False
+  if fm=="step":
+   spw=wt[-1]-wt[j];gw=[[],[],[]]
+   for i in X(j,w):gw[0 if wt[i]<wt[j]+spw/3 else 1 if wt[i]<wt[j]+2*spw/3 else 2].append(wy[i])
+   if any(not g for g in gw):return False
+   if min(Q(g,.65)for g in gw)<pw+max(.05,.35*ew):return False
+   if eq<max(.12,3*s2):return False
+   if any(v is None for v in th):return False
+   if min(th)<pq+max(.06,.5*eq):return False
+   pe3=E[:j]
+   if N(pe3)>=6:
+    h=N(pe3)//2
+    if Q(pe3[h:],.65)-Q(pe3[:h],.65)>.85*eq+.08:return False
+  else:
+   if eq<max(.1,2.5*s2):return False
+   if th[2]is None or th[1]is None:return False
+   if th[2]<pq+max(.1,.4*eq):return False
+   if th[1]<pq+.05*eq:return False
+  return True
+ p1=ps(bs_,"step");p2=ps(br,"rise");p3=ps(bk,"spike")
+ if not p3:
+  for cd in sorted(sec,key=lambda x:x[0]):
+   if ps(cd,"spike"):bk=cd;p3=True;break
+ bl=None;pl=False
+ if not p3:
+  Lv=[Q(wy[max(0,i-2):i+3],.3)for i in X(w)]
+  sl=max(D([Lv[i+1]-Lv[i]for i in X(w-1)])/sqrt(2),.015);cl=max(2.5*sl,.05)
+  F0l=L(Lv,[AV(Lv)]*w,cl);lc=[]
+  for _,j,m in sc[:40]:
+   tj,ok=gm(j)
+   if not ok:continue
+   L1=AV(Lv[:j]);Lp=AV(Lv[j:m]);L3=AV(Lv[m:])
+   lc.append((L(Lv,[L1]*j+[Lp]*(m-j)+[L3]*(w-m),cl),"spike",tj,Lp-L1,j,(L1,Lp,L3,m)))
+  for cd in sorted(lc,key=lambda x:x[0]):
+   Ls,nm,tj,ef,j,pr=cd;L1,Lp,L3,m=pr
+   s2l=sl*sqrt(1/max(j,1)+1/max(w-j,1))*2
+   if ef<max(.18,3*s2l):continue
+   if F0l-Ls<max(.06,45*sl*sl):continue
+   if Lp-L3<max(.14,2.5*s2l):continue
+   if L3-L1>.65*ef:continue
+   pq=Q(Lv[:j],.65);pk=Q(Lv[j:m],.85);rq=Q(Lv[m:],.6)
+   if pk-pq<max(.25,2.5*s2l):continue
+   if Lp-L1<.22:continue
+   if rq-pq>.45*(pk-pq):continue
+   if pk-rq<max(.22,2*s2l):continue
+   ow=wy[:j]+wy[m:]
+   if ow and max(ow)>=Q(wy[j:m],.85)-.15:continue
+   bl=cd;pl=True;break
+ er=False;ere=False;ql=[None]*4;jj=br or bs_ or bk
+ if jj is not None:
+  j=jj[4]
+  if w-j>=8:
+   s4=(wt[-1]-wt[j])/4;qs=[]
+   for a in X(4):
+    g=[E[i]for i in X(j,w)if wt[j]+a*s4<=wt[i]<wt[j]+(a+1)*s4 or(a==3 and wt[i]==wt[-1])]
+    qs.append(Q(g,.5)if g else None)
+   if all(v is not None for v in qs):
+    ere=qs[3]-qs[1]>max(.15,3*se_)and qs[3]-qs[2]>max(.12,2.5*se_)and qs[3]-qs[0]>max(.2,4*se_)and qs[2]>qs[1]-.02
+    er=ere
+   ql=[]
+   for a in X(4):
+    g=[wy[i]for i in X(j,w)if wt[j]+a*s4<=wt[i]<wt[j]+(a+1)*s4 or(a==3 and wt[i]==wt[-1])]
+    ql.append(Q(g,.35)if g else None)
+   if all(v is not None for v in ql):
+    er=er or(ql[3]-ql[1]>max(.12,2.5*se_)and ql[3]-ql[2]>max(.1,2*se_)and ql[3]-ql[0]>max(.18,3.5*se_)and ql[2]>ql[1]-.04)
+   if all(v is not None for v in qs)and w>=8:
+    er=er or(qs[1]-qs[0]>.03 and qs[2]-qs[1]>.03 and qs[3]-qs[2]>.03 and qs[3]-qs[0]>.25 and M(E[-3:])-M(E[-8:-5])>.05)
+ def sel():
+  if bs_ is None:return 1e18
+  j=bs_[4];return SM(E,j,ce)
+ def rel():
+  if br is None:return 1e18
+  Ls,nm,tj,ef,j,pr=br;S=wt[-1]-tj
+  if nm=="lin":fs=[lambda t,tj=tj:max(0.,t-tj)]
+  elif nm=="sqrt":fs=[lambda t,tj=tj:sqrt(max(0.,t-tj))]
+  elif nm=="quad":fs=[lambda t,tj=tj,S=S:max(0.,t-tj)/S,lambda t,tj=tj,S=S:(max(0.,t-tj)/S)**2]
+  else:fs=[lambda t,tj=tj,k=.4*S:min(max(0.,t-tj),k),lambda t,tj=tj,k=.4*S:max(0.,t-tj-k)]
+  r=F(wt,E,[(f,j)for f in fs]);return L(E,r[2],ce)if r else 1e18
+ lb=None;ch=None;me=4*se_*se_+.005
+ if p3 and(not p1 or bk[0]<sel()-me)and(not p2 or bk[0]<rel()-me):lb="spike_recovery";ch=bk
+ elif pl and not p1 and(not p2 or bl[3]>=.4):lb="spike_recovery";ch=bl
+ elif p1 and p2:
+  if er and rel()<sel()-(.03 if(ere or(ql[3]is not None and ql[0]is not None and ql[3]-ql[0]>.8))else .06):lb="sustained_rise";ch=br
+  else:lb="step_stable";ch=bs_
+ elif p1:
+  if er and br is not None and br[3]>=max(.15,4*se(br[4],w-br[4])):lb="sustained_rise";ch=br
+  else:lb="step_stable";ch=bs_
+ elif p2:lb="sustained_rise";ch=br
+ elif p3:lb="spike_recovery";ch=bk
+ if lb is None:return None,None
+ Ls,nm,tj,ef,j,pr=ch
+ if lb=="step_stable"and nm=="ramp"and bp:pr=pr+(Ls/bp,)
+ return lb,R(T,Y,lb,nm,tj,pr,sw,j)
+def R(T,Y,lb,nm,tj,pr,sw,j=0):
+ wt,wy,wd=W(T,Y);w=N(wt)
+ e=[Q(wy[max(0,i-4):i+1],.7)for i in X(w)]
+ def cx(k,T2):
+  a,b=e[k-1],e[k];f=(T2-a)/(b-a)if b>a else 0.
+  return wt[k-1]+min(1.,max(0.,f))*(wt[k]-wt[k-1])
+ lk=next((i for i in X(w)if wt[i]>=tj-12),1);hk=next((i for i in X(w)if wt[i]>tj+13),w-1)
+ if lb=="sustained_rise":
+  n=N(T);sd=max(1,n//800);st=T[::sd];sy=Y[::sd]
+  sr=max(D([sy[i+1]-sy[i]for i in X(N(sy)-1)])/sqrt(2),.015);cr=max(2.5*sr,.05)
+  def f0(t0,ap=True):
+   pe=[sy[i]for i in X(N(st))if st[i]<t0-1]
+   if N(pe)<5 or T[-1]-t0<10:return None
+   L1=M(pe);S0=T[-1]-t0;fs=[min(1.,max(0.,(st[i]-t0)/S0))for i in X(N(st))]
+   bl=None;s11=S(f*f for f in fs);s12=S(f**3 for f in fs);s22=S(f**4 for f in fs)
+   r1=S(fs[i]*(sy[i]-L1)for i in X(N(st)));r2=S(fs[i]*fs[i]*(sy[i]-L1)for i in X(N(st)))
+   dt=s11*s22-s12*s12;cn=[]
+   if dt>0:
+    b1=(r1*s22-r2*s12)/dt;b2=(r2*s11-r1*s12)/dt
+    if b1>=0 and b2>=0 and b1+b2>.1:cn.append([L1+b1*fs[i]+b2*fs[i]*fs[i]for i in X(N(st))])
+    if b2<0 and s11>0 and r1/s11>.1:cn.append([L1+(r1/s11)*fs[i]for i in X(N(st))])
+    if b1<0 and s22>0 and r2/s22>.1:cn.append([L1+(r2/s22)*fs[i]*fs[i]for i in X(N(st))])
+   if ap:
+    for pw in(.5,.65,.8):
+     gs=[f**pw for f in fs];dn=S(g*g for g in gs)
+     if dn>0:
+      A=S(gs[i]*(sy[i]-L1)for i in X(N(st)))/dn
+      if A>.1:cn.append([L1+A*gs[i]for i in X(N(st))])
+   for p2 in cn:
+    l=L(sy,p2,cr)
+    if bl is None or l<bl:bl=l
+   return bl
+  bq=None;bp=None;t0=tj-max(12,wd)
+  while t0<=tj+max(30,2*wd):
+   lq=f0(t0,False);lp=f0(t0,True)
+   if lq is not None and(bq is None or lq<bq[0]):bq=(lq,t0)
+   if lp is not None and(bp is None or lp<bp[0]):bp=(lp,t0)
+   t0+=1.
+  if bq is None:return tj
+  up=bp is not None and bp[1]>=bq[1]+5;bst=bp if up else bq
+  t0=bst[1]-1
+  while t0<=bst[1]+1:
+   l=f0(t0,up)
+   if l is not None and l<bst[0]:bst=(l,t0)
+   t0+=.25
+  sw2=0.;st2=0.;t0=bst[1]-5
+  while t0<=bst[1]+1:
+   l=f0(t0,up)
+   if l is not None:
+    wq=exp(-(l-bst[0])/.01);sw2+=wq;st2+=wq*t0
+   t0+=.5
+  so=st2/sw2 if sw2>0 else bst[1]
+  lf=f0(so-5,up);rg=f0(so+5,up)
+  if(lf is None or lf-bst[0]<.05)or(rg is None or rg-bst[0]<.05):
+   lo=[Q(sy[max(0,i-4):i+1],.25)for i in X(N(st))]
+   pl=[lo[i]for i in X(4,N(st))if st[i]<tj-1]
+   if N(pl)>=5:
+    blo=Q(pl,.6);dlo=max(.05,1.8*D(pl))
+    for i in X(4,N(st)-1):
+     if st[i]<tj-15:continue
+     if lo[i]>blo+dlo and lo[i+1]>blo+dlo:return(so+st[i]-1)/2
+  return so
+ if lb=="spike_recovery":
+  m=pr[3]if N(pr)>3 else w-1
+  prr=[Y[i]for i in X(N(T))if T[i]<tj-6]or Y[:max(1,j)]
+  L1=M(prr);pkr=[Y[i]for i in X(N(T))if tj-2<=T[i]<=(wt[m]if m<w else T[-1])]
+  Lp=Q(pkr,.8)if pkr else pr[1];ef=Lp-L1
+  if ef>.1:
+   for i in X(N(T)):
+    if T[i]<tj-12:continue
+    if Y[i]>L1+.35*ef and S(Y[i:i+3])/max(1,N(Y[i:i+3]))>L1+.5*ef and S(Y[i+2:i+5])/max(1,N(Y[i+2:i+5]))>L1+.75*ef:return T[i]-1
+  pq=Q([wy[i]for i in X(w)if wt[i]<tj-6],.65)if j>0 else Q([e[i]for i in X(4,w)if wt[i]<tj-1]or e[:max(1,j)],.7)
+  ee=Q(wy[j:m],.85)-pq if m>j else pr[1]-pr[0];T2=pq+.35*ee
+  for k in X(max(1,lk),min(hk,w-1)):
+   if e[k]>T2 and e[k+1]>T2:return cx(k,T2)-2.5
+  return tj
+ cw=max(2.5*sw,.05);swn=1e18
+ for j2 in X(2,w-1):
+  swn=min(swn,SM(wy,j2,cw))
+ br=None
+ for ww in(6,10,16,24,36):
+  t0=tj-max(8,wd)
+  while t0<=tj+max(8,wd):
+   rf=RF(wt,wy,t0,ww,cw,1)
+   if rf is not None and rf[3]:
+    if br is None or rf[0]<br[0]:br=(rf[0],t0,ww)
+   t0+=.5
+ ro=br[1]if br is not None else None;rr=br[0]/swn if br is not None else 9.
+ if nm=="ramp"and N(pr)>3 and pr[3]<.7 and pr[2]>=10 and pr[1]-pr[0]>=.5:
+  ww=pr[2];bst=None;t0=tj-6
+  while t0<=tj+6:
+   rf=RF(wt,wy,t0,ww,cw,2)
+   if rf is not None:
+    if bst is None or rf[0]<bst[0]:bst=(rf[0],t0)
+   t0+=.25
+  return bst[1]if bst else tj
+ n=N(T);sd=max(1,n//600);st=T[::sd];sy=Y[::sd]
+ L1f=pr[0];eff=pr[1]-pr[0]
+ cp=max(2.5*max(D([sy[i+1]-sy[i]for i in X(N(sy)-1)])/sqrt(2),.015),.05);cn=[]
+ for k in X(1,N(st)):
+  if abs(st[k]-tj)>max(12,1.6*wd):continue
+  pe=sy[:k];po=sy[k:]
+  if N(pe)<4 or N(po)<4:continue
+  if st[k]-st[0]<8:continue
+  if M(sy[max(0,k-5):k])>L1f+max(.14,.4*eff):continue
+  if M(sy[k:k+5])<L1f+max(.1,.35*eff):continue
+  cn.append((L(sy,[M(pe)]*k+[M(po)]*(N(st)-k),cp),k))
+ if cn:
+  lb2,kb=min(cn);kk=min(k for l,k in cn if l<=lb2*1.05+.002 and st[k]>=st[kb]-6)
+  so=(st[kk-1]+st[kk])/2
+  if ro is not None and((rr<.75 and so-8<=ro<=so+3)or(rr<.92 and so-4<=ro<=so+3)):return ro
+  return so
+ return tj
+def K(T,Y,ats,tidx):
+ tt=[T[i]for i in tidx];yy=[Y[i]for i in tidx];n=N(tt)
+ if n<8:return None
+ _wt,_wy,_wd=W(tt,yy)
+ sp=max(D([_wy[i+1]-_wy[i]for i in X(N(_wy)-1)])/sqrt(2),.02)if N(_wy)>2 else .05
+ for s in X(min(30,n-6),1,-1):
+  pt,py=tt[:n-s],yy[:n-s];tt2,ty=tt[n-s:],yy[n-s:]
+  rc=[v for t,v in zip(pt,py)if t>=tt2[0]-45]
+  if N(rc)<6:rc=py
+  Lp=sorted(rc)[min(N(rc)-1,int(.4*N(rc)))];tm=M(ty)
+  if tm-Lp<max(.25,3*sp):continue
+  p10=[v for t,v in zip(pt,py)if t>=tt2[0]-10]
+  if N(p10)>=3 and tm-M(p10)<=max(.25,3*sp):continue
+  if min(ty)<Lp+max(.12,2*sp):continue
+  ft=tt2[0];lpa=max([t for t in ats if t<ft],default=ft);la=ats[-1]
+  ms=la-(lpa+ft)/2
+  wt,wy,wd=W(pt,py)if N(pt)>=8 else([],[],1)
+  eh=max(M(wy[max(0,i-1):i+2])for i in X(N(wy)))if wy else Lp
+  if eh>=tm-max(.06,sp):continue
+  if ms>=7:continue
+  if ft-lpa>4.5 and ty[-1]<ty[0]-.08:continue
+  ge=None
+  for gi in X(1,n):
+   if tt[gi]-tt[gi-1]>4.5 and ft-8<=tt[gi]<=ft:ge=tt[gi]
+  if ge is not None:
+   sg=[yy[gi]for gi in X(n)if ge<=tt[gi]<=ft+2]
+   if sg and sg[0]>Lp+.2 and(sg[-1]<sg[0]-.08 or M(sg[-2:])<sg[0]-.15):continue
+  return s
+ return None
+def Z(T,V):
+ T=[float(t)for t in T];V=[float(v)for v in V]
+ if not T:return{"label":"insufficient_data","onset_time":None}
+ Y,ats,ti=P(T,V)
+ if N(ats)<15 or(ats and ats[-1]-ats[0]<14):return{"label":"insufficient_data","onset_time":None}
+ tt=[T[i]for i in ti];yy=[Y[i]for i in ti]
+ s=K(T,Y,ats,ti)
+ if s is not None:
+  n=N(tt)
+  if n-s>=13:
+   l2,o2=G(tt[:n-s],yy[:n-s])
+   if l2:return{"label":l2,"onset_time":round(float(min(max(o2,T[0]),T[-1])),4)}
+  return{"label":"insufficient_data","onset_time":None}
+ lb,on=G(tt,yy)
+ if lb:return{"label":lb,"onset_time":round(float(min(max(on,T[0]),T[-1])),4)}
+ return{"label":"no_change","onset_time":None}
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    files = []
-    if os.path.isdir(in_dir):
-        files = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if files:
-        os.makedirs(out_dir, exist_ok=True)
-        for f in files:
-            with open(os.path.join(in_dir, f), "r", encoding="utf-8") as fh:
-                payload = json.loads(fh.read().strip())
-            out = solve_one(payload)
-            stem = f[:-3]
-            with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(out) + "\n")
-    else:
-        line = sys.stdin.read().strip()
-        if line:
-            out = solve_one(json.loads(line))
-            sys.stdout.write(json.dumps(out) + "\n")
-
-
-if __name__ == "__main__":
-    main()
+ di=os.environ.get("MAKEFUN_INPUT_DIR","/input");do=os.environ.get("MAKEFUN_OUTPUT_DIR","/output")
+ os.makedirs(do,exist_ok=True)
+ for fn in sorted(os.listdir(di)):
+  if not fn.endswith(".in"):continue
+  d=json.load(open(os.path.join(di,fn)))
+  r=Z(d["timestamps"],d["values"])
+  open(os.path.join(do,fn[:-3]+".out"),"w").write(json.dumps(r,separators=(",",":"))+"\n")
+if __name__=="__main__":main()
