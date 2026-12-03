@@ -169,7 +169,7 @@ def RO(tt,yy,hint=None,bins=None):
  sfb=min(((r[0],o)for l,o in prof if(r:=SF(wt,wy,o,c,pm))and r[0]is not None),default=None)
  if sfb is not None:
   lm=min(prof)[0];tau=max(.25,.05*lm);lsf=min(prof,key=lambda z:abs(z[1]-sfb[1]))[0]
-  if sfb[1]>pick+5 and(lsf-lm)/tau<=.3 and det<1:pick=sfb[1]
+  if sfb[1]>pick+4 and(lsf-lm)/tau<=.3 and det<1:pick=sfb[1]
  return pick
 def F2(wt,wy,t0,w,c):
  g=[C((t-t0)/w)for t in wt];u=[1-x for x in g];r=Y(u,g,wy)
