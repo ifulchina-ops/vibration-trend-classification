@@ -83,7 +83,7 @@ def BS(tt,yy):
  return wt,wy,wd
 def SE(st,sy,o,c,L1,mode,it=2):
  S0=st[-1]-o;f=[C((x-o)/S0)for x in st];r=[v-L1 for v in sy];c2=c*c/2;bt=None;bdl=None;bdet=0;amp=0
- bb=([math.sqrt(x)for x in f],f,[x*x for x in f],[min(x,.4)for x in f],[x-min(x,.4)for x in f])
+ m=[min(x,.4)for x in f];bb=([math.sqrt(x)for x in f],f,[x*x for x in f],m,[x-z for x,z in zip(f,m)])
  fv=C(12/S0);amin=.05 if mode else 0
  for si in R(4):
   if not mode and si==1:continue
@@ -223,12 +223,12 @@ def RF(tt,yy,lab,tj,par,sw,j=0,bins=None,qk=0):
  return max(ec,tj-8)if(ec is not None and ec<tj-2)else tj
 def DC(tt,yy,qk=0):
  if N(tt)<13:return None,None,0
- wt,wy,wd=BS(tt,yy);W=N(wt);Ev=[Q(wy[max(0,i-2):i+3],.7)for i in R(W)];sw=G(wy);sg=max(G(Ev),.35*sw);c=K(sw);ce=K(sg);bs=None;br=None;bp=9e9;bc=None;pm=PM(wy);pe=[0,*AU(Ev)];pe2=[0,*AU(v*v for v in Ev)];pw=[0,*AU(wy)];pw2=[0,*AU(v*v for v in wy)]
+ wt,wy,wd=BS(tt,yy);W=N(wt);Ev=[Q(wy[max(0,i-2):i+3],.7)for i in R(W)];sw=G(wy);sg=max(G(Ev),.35*sw);c=K(sw);ce=K(sg);bs=None;br=None;bp=9e9;bc=None;pm=PM(wy);pe=[0,*AU(Ev)];pe2=[0,*AU(v*v for v in Ev)]
  def s2(P,P2,a,b):
   if b<=a:return 0
   s=P[b]-P[a];return(P2[b]-P2[a])-s*s/(b-a)
  def s3(P,P2,j,m):return s2(P,P2,0,j)+s2(P,P2,j,m)+s2(P,P2,m,W)
- sc=[];scw=[];jc=[]
+ sc=[];jc=[]
  for j in R(2,W-3):
   tj=(wt[j-1]+wt[j])/2;k=B(tt,tj)
   if k<6 or N(tt)-k<7 or tt[k-1]-tt[0]<10 or tt[-1]-tt[k]<14:continue
@@ -238,7 +238,7 @@ def DC(tt,yy,qk=0):
   if r and r[0]is not None and(br is None or r[0]<br[0]):br=(r[0],1,tj,r[1],j,())
   for m in R(j+2,W-2):
    if wt[-1]-wt[m]<4:continue
-   sc.append((s3(pe,pe2,j,m),j,m));scw.append((s3(pw,pw2,j,m),j,m))
+   sc.append((s3(pe,pe2,j,m),j,m))
  for Ls0,_,tj,_,j,_ in jc:
   if Ls0>1.8*bp and abs(j-bs[4])>5:continue
   for w in RW:
@@ -252,7 +252,7 @@ def DC(tt,yy,qk=0):
    tj=(wt[j-1]+wt[j])/2;L1=A(sy[:j]);Lp=A(sy[j:m]);L3=A(sy[m:]);Ls=L(sy,[L1]*j+[Lp]*(m-j)+[L3]*(W-m),cc);cd=(Ls,fam,tj,Lp-L1,j,(L1,Lp,L3,m));out.append(cd)
    if bt is None or Ls<bt[0]:bt=cd
   return bt,out
- bsp,sec=ms(Ev,ce,2,sc);bw,_=ms(wy,c,3,scw);qst=max(1,N(tt)//600);tq=tt[::qst];yq=yy[::qst]
+ bsp,sec=ms(Ev,ce,2,sc);qst=max(1,N(tt)//600);tq=tt[::qst];yq=yy[::qst]
  def ps(cd,fam):
   if cd is None:return 0
   Ls,_,tj,eff,j,par=cd;e0=(1/max(j,1)+1/max(W-j,1))**.5*2;s=sw*e0;se2=sg*e0
@@ -283,8 +283,7 @@ def DC(tt,yy,qk=0):
  if not pe_:
   for cd in O(sec):
    if ps(cd,2):bsp=cd;pe_=1;break
- pw_=ps(bw,3);pk=pe_ or pw_
- if pw_ and not pe_:bsp=bw
+ pk=pe_
  spe=bsp[0]if pk else 9e9;env=0;jj=br or bs or bsp
  if jj is not None:
   j=jj[4];sp4=(wt[-1]-wt[j])/4;qb=[j]+[B(wt,wt[j]+a*sp4)for a in(1,2,3)]+[W];qs=[Q(Ev[qb[a]:qb[a+1]],.5)if qb[a+1]>qb[a]else None for a in R(4)]
