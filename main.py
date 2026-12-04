@@ -129,11 +129,6 @@ def SN(st,sy,cr,step):
  prof,bo=sc(None,0,step,1 if step>1.25 else 2)
  if not prof:return prof,bo,None,None,[]
  oa=bo[1];oq=P60(prof);dl=bo[2][2]
- if step>1.25:
-  tau=max(.25,.05*min(prof)[0])
-  fp,fb=sc((oa+oq)/2,abs(oa-oq)/2+1.5*step,step/8,2)
-  if fb:oa=fb[1];dl=fb[2][2]
-  if fp:oq=P60(fp,tau)
  return prof,bo,oa,oq,dl
 def PF(tt,yy,kind,W,q):
  cr=K(G(yy));sp=tt[-1]-tt[0];big=sp>175;stp=max(1,N(tt)//((180,300),(110,140))[big][kind]);st=tt[::stp]
@@ -144,8 +139,8 @@ def PF(tt,yy,kind,W,q):
    lo=B(tt,t-W/2);seg=yy[lo:BR(tt,t+W/2)];sy.append(Q(seg,q)if seg else yy[min(lo,N(yy)-1)])
  step=sp/64 if big else 1.25;prof,bo,oa,oq,dl=SN(st,sy,cr,step)
  return prof,st,sy,cr,oa,oq,dl,step
-def P60(prof,tau=None):
- lm=min(prof)[0];tau=tau or max(.25,.05*lm);ws=[(math.exp(-(l-lm)/tau),o)for l,o in prof];tot=sum(w for w,_ in ws);ac=0
+def P60(prof):
+ lm=min(prof)[0];tau=max(.25,.05*lm);ws=[(math.exp(-(l-lm)/tau),o)for l,o in prof];tot=sum(w for w,_ in ws);ac=0
  for w,o in ws:
   ac+=w
   if ac>=.6*tot:return o
